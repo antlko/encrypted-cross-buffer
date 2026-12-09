@@ -41,6 +41,7 @@ func init() {
 		{"resume", "resume syncing (same as `mode both`)", func(a []string) error { return cmdSetMode("resume", "both", a) }},
 		{"status", "show relay reachability, group, devices, mode", cmdStatus},
 		{"doctor", "check whether the relay is reachable from this network (DNS, TLS, WebSocket...)", cmdDoctor},
+		{"update", "update ecb to the latest release", cmdUpdate},
 		{"version", "print the version", cmdVersion},
 	}
 }
@@ -116,6 +117,8 @@ Quick start
                      on the new device run   ecb join --relay https://ecb.example.com 7-orbit-velvet-candle
   4. On every device run   ecb run   (or install it as a service, see contrib/)
   5. Copy on one device, paste on the others.
+
+Later: "ecb update" installs the latest release (do it on every device, then restart "ecb run").
 
 Commands
 `)

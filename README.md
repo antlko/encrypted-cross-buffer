@@ -22,6 +22,7 @@
 - [Modes, and advice for a work laptop](#modes-and-advice-for-a-work-laptop)
 - [Images](#images)
 - [Limits](#limits)
+- [Updating](#updating)
 - [Behind a corporate VPN?](#behind-a-corporate-vpn)
 - [Troubleshooting](#troubleshooting)
 - [FAQ](#faq)
@@ -241,6 +242,8 @@ You should see `ok`. Use `http://127.0.0.1:8080` as the relay URL below. No `TUN
 
   You should see `ecb dev` (a build from source has no release version).
 
+  *Needs Go 1.26+ from https://go.dev/dl/ (the `golang-go` package of apt/Ubuntu is too old and `make` then says `go: not found`). Go also downloads its pinned toolchain from `proxy.golang.org`; on a network that blocks it (some corporate VPNs) the build fails with `lookup proxy.golang.org ... connection refused`. In that case use the release download above, which needs no Go.*
+
 - **Build from source (Windows, PowerShell, no `make`):**
 
   ```powershell
@@ -259,6 +262,8 @@ You should see `ok`. Use `http://127.0.0.1:8080` as the relay URL below. No `TUN
   ```
 
   The binary lands in `$(go env GOPATH)/bin`; make sure that folder is on your `PATH`.
+
+Already installed? To get a newer version later, see [Updating](#updating) (`ecb update`).
 
 Platform notes:
 
@@ -398,6 +403,54 @@ If you do use it on a work computer, pick the direction that matches your risk:
 
 *Because only the latest item is kept for 10 minutes, a device that is offline for longer than that misses it. This is a clipboard, not a backup.*
 
+## Updating
+
+### Update `ecb` on a computer
+
+```bash
+ecb update            # install the latest release
+ecb update --check    # only look: prints "up to date" or "update available: v1.0.0 -> v1.1.0"
+ecb update --version v1.0.0   # install exactly this release (also lets you go back; it prints a notice)
+```
+
+You should see `updating ecb v1.0.0 -> v1.1.0 ...` and then `updated ecb v1.0.0 -> v1.1.0`. `ecb update` downloads the right file for your OS and CPU from the GitHub release, checks it against the release's `SHA256SUMS`, runs the new binary once to confirm its version, and only then replaces the old one. If anything fails, the old `ecb` stays as it was. Your settings, keys and relay are not touched. It uses your `HTTPS_PROXY` / `NO_PROXY` settings if you have them.
+
+**Restart the running program.** A running `ecb run` keeps using the old version until you restart it:
+
+| Platform | Restart |
+| --- | --- |
+| macOS (launchd) | `launchctl kickstart -k gui/$(id -u)/com.example.ecb` (use the `Label` from your plist) |
+| Linux (systemd user unit) | `systemctl --user restart ecb.service` |
+| Windows | End the `ecb` task in Task Scheduler and start it again (or sign out and in) |
+| By hand | Ctrl-C, then `ecb run` |
+
+Do this on **every device**. Devices on different versions keep working together as long as the release notes do not say the wire format changed ([docs/OPERATIONS.md](docs/OPERATIONS.md#upgrades)); when in doubt, update all devices.
+
+If `ecb` lives in a folder you cannot write to (for example `/usr/local/bin`), `ecb update` stops with `permission denied` and tells you to run `sudo ecb update`. It never asks for admin rights by itself.
+
+**How far to trust it.** `SHA256SUMS` is downloaded from the same GitHub release as the archive. It protects against corrupted, partial or wrong downloads, but it is **not a signature**: if someone took over the GitHub account or the release, they could replace both files. Releases are not signed yet. If that matters to you, build from source (below) after reading the code.
+
+### Installed with `go install`, or built from source
+
+`ecb update` refuses to touch a build from source (`ecb version` says `dev`). Update it like this:
+
+```bash
+go install github.com/antlko/encrypted-cross-buffer/cmd/ecb@latest     # if you used go install
+# or, from your clone:
+git pull && make build && sudo install -m 0755 bin/ecb /usr/local/bin/ecb
+```
+
+(`ecb update --version vX.Y.Z` or `ecb update --force` replace a source build with a release binary.)
+
+### Update the relay (the server)
+
+The relay is untrusted, so the order does not matter for security: update the relay and the devices in any order.
+
+- **Portainer / the published image:** change `ECB_IMAGE_TAG` (for example `1.1.0`) and use **Update the stack > Re-pull image**. With Compose on the command line: set `ECB_IMAGE_TAG` and run `docker compose pull && docker compose up -d`.
+- **Compose built from a clone (Option A / B):** `git pull`, then `docker compose --profile tunnel up -d --build`.
+
+The data volume persists. Devices reconnect by themselves after a few seconds. More in [docs/OPERATIONS.md](docs/OPERATIONS.md#upgrades).
+
 ## Behind a corporate VPN?
 
 Corporate VPNs and proxies sometimes break things that `ecb` needs: long-lived WebSocket connections, or direct access to your domain. Run the built-in diagnostic **before** you blame the app:
@@ -439,6 +492,10 @@ Good to know:
 
 | Symptom | Likely cause and fix |
 | --- | --- |
+| `make build`: `go: not found` or `lookup proxy.golang.org` | No Go installed, or the network blocks Go's download proxy. Skip building and use the release download in [Install](#2-install-ecb-on-each-computer). |
+| `ecb update`: `permission denied` | The folder holding `ecb` is not writable by you. Run `sudo ecb update`, or install `ecb` in a folder you own. |
+| `ecb update`: `built from source` | Your `ecb` is a source build (`dev`). Use `git pull && make build`, or `ecb update --force` to switch to the release binary. |
+| `ecb update`: `cannot reach GitHub` or HTTP 403/429 | A proxy or VPN blocks `api.github.com`/`github.com`, or you hit GitHub's limit of 60 anonymous requests per hour (wait an hour). Set `HTTPS_PROXY`, or use the manual download block in [Install](#2-install-ecb-on-each-computer). |
 | `ecb version`: `cannot execute binary file: Exec format error` | You installed a build for another OS or CPU (for example `darwin_amd64`, which is a Mac build, on Linux). Check `uname -sm`, then use the copy-paste download block in [Install](#2-install-ecb-on-each-computer), which picks the right file. |
 | `sudo` prints `/etc/sudoers.d/...: wildcards are not allowed in command arguments` | That is a problem in your own sudoers file, not in `ecb`. The command still runs; fix the file with `sudo visudo -f /etc/sudoers.d/<name>` when convenient. |
 | `docker compose up` says `set ECB_ENROLL_TOKEN in .env` | `.env` is missing or the token is empty. Copy `.env.example` to `.env` and set it. |
@@ -549,7 +606,7 @@ CI (`.github/workflows/ci.yml`) runs gofmt, vet, tests with `-race`, cross-build
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - short as-built overview.
 - [docs/OPERATIONS.md](docs/OPERATIONS.md) - deploy, configure, back up, upgrade, revoke, recover.
 - [docs/SECURITY.md](docs/SECURITY.md) - security model and what is not protected.
-- [docs/decisions/](docs/decisions/) - architecture decision records (ADR-001 to ADR-011).
+- [docs/decisions/](docs/decisions/) - architecture decision records (ADR-001 to ADR-012).
 
 ## Licence
 
