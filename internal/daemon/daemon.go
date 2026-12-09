@@ -39,12 +39,13 @@ type Options struct {
 	Clip     clip.Clipboard
 	Logger   *slog.Logger
 
-	Debounce      time.Duration // default 300 ms
+	Debounce      time.Duration // default 120 ms
 	ConfigPoll    time.Duration // default 2 s
 	RosterRefresh time.Duration // default 5 min
-	// EchoWindow: after applying a remote item, local events of the same kind
-	// are ignored for this long (the OS may hand back re-encoded content whose
-	// hash differs). Default 1.5 s; negative disables.
+	// EchoWindow: after applying a remote PNG, local PNG events are ignored for
+	// this long (the OS may hand back re-encoded content whose hash differs).
+	// Text is never covered by it: text echo is byte-exact and handled by the
+	// exact-hash echo marker. Default 1.5 s; negative disables.
 	EchoWindow time.Duration
 	// ClientTune adjusts the relay client configuration (tests).
 	ClientTune func(*client.Config)
@@ -62,22 +63,42 @@ type Daemon struct {
 	rosMu sync.RWMutex
 	ros   *roster.Roster
 
-	cfg                 Config
-	cfgStamp            fileStamp
-	lastRefr            time.Time
-	lastSent            [32]byte
-	lastApplied         [32]byte
-	hasSent, hasApplied bool
-	appliedAt           map[clip.Kind]time.Time
-	retryDelay          time.Duration // base backoff between fetch attempts (tests)
-	seen                map[string]struct{}
-	seenOrder           []string
+	cfg        Config
+	cfgStamp   fileStamp
+	lastRefr   time.Time
+	lastSent   [32]byte
+	lastSentAt time.Time
+	hasSent    bool
+	echo       map[clip.Kind]echoMarker // echo markers of our own clipboard writes
+	appliedAt  map[clip.Kind]time.Time  // last successful remote apply (PNG echo window)
+	retryDelay time.Duration            // base backoff between fetch attempts (tests)
+	seen       map[string]struct{}
+	seenOrder  []string
 
 	ready     chan struct{}
 	readyOnce sync.Once
 	sent      atomic.Int64
 	applied   atomic.Int64
 }
+
+// echoMarker remembers the hash of an item we just wrote to the clipboard so
+// the watcher's report of that very write is not sent back. It is NOT consumed by
+// a match (the OS may report one write twice); it dies on expiry
+// (echoMarkerTTL), on a local event of that kind with a different hash, or
+// when a newer remote apply replaces it.
+type echoMarker struct {
+	hash [32]byte
+	at   time.Time
+	set  bool
+}
+
+const (
+	echoMarkerTTL = 3 * time.Second
+	// dupSendWindow: an event with the same hash as the last send, arriving
+	// within this window, is a duplicate delivery of the same clipboard change.
+	// Later identical events are deliberate re-copies and ARE sent.
+	dupSendWindow = 500 * time.Millisecond
+)
 
 type fileStamp struct {
 	mod  time.Time
@@ -94,7 +115,7 @@ func New(o Options) (*Daemon, error) {
 		o.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	if o.Debounce <= 0 {
-		o.Debounce = 300 * time.Millisecond
+		o.Debounce = 120 * time.Millisecond
 	}
 	if o.ConfigPoll <= 0 {
 		o.ConfigPoll = 2 * time.Second
@@ -117,7 +138,7 @@ func New(o Options) (*Daemon, error) {
 		return nil, errors.New("cannot read the stored roster with this device's key (wrong keystore?)")
 	}
 	d := &Daemon{o: o, log: o.Logger, state: st, self: o.Identity.DeviceID(), ros: r,
-		appliedAt: map[clip.Kind]time.Time{}, seen: map[string]struct{}{}, ready: make(chan struct{})}
+		appliedAt: map[clip.Kind]time.Time{}, echo: map[clip.Kind]echoMarker{}, seen: map[string]struct{}{}, ready: make(chan struct{})}
 	if _, ok := r.Lookup(d.self); !ok {
 		return nil, ErrRevoked
 	}
@@ -511,17 +532,22 @@ func (d *Daemon) handleRemote(ctx context.Context, ev client.Event) {
 	default:
 		return
 	}
-	// Record the hash BEFORE writing: the clipboard watcher will report our own
-	// write and must find it here.
-	d.lastApplied, d.hasApplied = hashOf(k, item.Body), true
-	d.appliedAt[k] = time.Now()
+	// Set the echo marker BEFORE writing: the watcher may report our
+	// own write before Write returns. Clear it if the write fails so a failed
+	// write never suppresses a later deliberate copy.
+	d.echo[k] = echoMarker{hash: hashOf(k, item.Body), at: time.Now(), set: true}
 	wctx, wc := context.WithTimeout(ctx, 10*time.Second)
 	err = d.o.Clip.Write(wctx, k, item.Body)
 	wc()
 	if err != nil {
+		delete(d.echo, k)
 		d.log.Warn("cannot write clipboard", "err", err)
 		return
 	}
+	d.hasSent = false // a remote apply ends any "duplicate of last send" suppression
+	now := time.Now()
+	d.echo[k] = echoMarker{hash: d.echo[k].hash, at: now, set: true}
+	d.appliedAt[k] = now
 	d.applied.Add(1)
 	d.log.Info("clipboard updated from another device", "kind", k.String(), "bytes", len(item.Body))
 }
@@ -562,11 +588,32 @@ func (d *Daemon) handleLocal(ctx context.Context, e clip.Event) {
 		return
 	}
 	h := hashOf(e.Kind, e.Data)
-	if (d.hasApplied && h == d.lastApplied) || (d.hasSent && h == d.lastSent) {
-		return // our own write or a repeat
+	// Loop prevention: while the marker of our own write is alive, every local
+	// event of that kind with the same hash is suppressed (the OS may report
+	// one write more than once). A different-hash event proves the clipboard
+	// changed, so the marker dies and a later identical copy is deliberate and
+	// is sent. Only PNG additionally gets the time window, since
+	// the OS may re-encode an image and change its hash.
+	if m := d.echo[e.Kind]; m.set {
+		if time.Since(m.at) > echoMarkerTTL {
+			delete(d.echo, e.Kind)
+		} else if m.hash == h {
+			d.log.Debug("local event is the echo of our own clipboard write; not sent", "kind", e.Kind.String())
+			return
+		} else {
+			delete(d.echo, e.Kind)
+		}
 	}
-	if w := d.o.EchoWindow; w > 0 && time.Since(d.appliedAt[e.Kind]) < w {
-		d.log.Debug("local change right after applying a remote item ignored (echo)")
+	if e.Kind == clip.KindPNG {
+		if w := d.o.EchoWindow; w > 0 && time.Since(d.appliedAt[e.Kind]) < w {
+			d.log.Debug("local image change right after applying a remote image ignored (re-encode echo)")
+			return
+		}
+	}
+	// Duplicate delivery of the same clipboard change: same hash as the last
+	// send, within dupSendWindow. Anything later is a deliberate re-copy.
+	if d.hasSent && h == d.lastSent && time.Since(d.lastSentAt) <= dupSendWindow {
+		d.log.Debug("duplicate local event right after a send; not sent again", "kind", e.Kind.String())
 		return
 	}
 	// Pick up devices added/removed since the last look so the item is
@@ -579,7 +626,7 @@ func (d *Daemon) handleLocal(ctx context.Context, e clip.Event) {
 	cancel()
 	switch {
 	case err == nil:
-		d.lastSent, d.hasSent = h, true
+		d.lastSent, d.lastSentAt, d.hasSent = h, time.Now(), true
 		d.sent.Add(1)
 		d.log.Info("clipboard sent", "kind", e.Kind.String(), "bytes", len(e.Data), "id", ref.ID)
 	case errors.Is(err, client.ErrNoRecipients):

@@ -120,11 +120,13 @@ func newWorld(t *testing.T, n int) *world {
 	return w
 }
 
-func (w *world) start(d *device) {
+func (w *world) start(d *device) { w.t.Helper(); w.startEcho(d, -1) }
+
+func (w *world) startEcho(d *device, echoWindow time.Duration) {
 	w.t.Helper()
 	dm, err := New(Options{Store: d.store, Identity: d.id, Clip: d.cb,
 		Logger:   slog.New(slog.NewTextHandler(d.logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
-		Debounce: 50 * time.Millisecond, ConfigPoll: 50 * time.Millisecond, EchoWindow: -1,
+		Debounce: 50 * time.Millisecond, ConfigPoll: 50 * time.Millisecond, EchoWindow: echoWindow,
 		ClientTune: func(c *client.Config) { c.BackoffMin = 20 * time.Millisecond; c.BackoffMax = 100 * time.Millisecond }})
 	if err != nil {
 		w.t.Fatal(err)
@@ -488,5 +490,171 @@ func TestSetModeDoesNotSilentlyOverwriteBrokenConfig(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(path + ".bad"); string(b) != `{broken` {
 		t.Fatal("old file not kept as .bad")
+	}
+}
+
+// fakeClip is an event-driven clipboard: tests inject user copies and control
+// what the watcher reports after our own Write.
+type fakeClip struct {
+	mu       sync.Mutex
+	data     map[clip.Kind][]byte
+	events   chan clip.Event
+	failNext bool
+	readback func(clip.Kind, []byte) []byte // what the watcher reports after Write
+}
+
+func newFakeClip() *fakeClip {
+	return &fakeClip{data: map[clip.Kind][]byte{}, events: make(chan clip.Event, 16)}
+}
+
+func (f *fakeClip) Read(_ context.Context, k clip.Kind) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if b, ok := f.data[k]; ok {
+		return b, nil
+	}
+	return nil, clip.ErrNoData
+}
+
+func (f *fakeClip) Write(_ context.Context, k clip.Kind, b []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failNext {
+		f.failNext = false
+		return errors.New("write refused")
+	}
+	f.data[k] = b
+	rb := b
+	if f.readback != nil {
+		rb = f.readback(k, b)
+	}
+	f.events <- clip.Event{Kind: k, Data: rb}
+	return nil
+}
+
+func (f *fakeClip) Watch(ctx context.Context) <-chan clip.Event {
+	out := make(chan clip.Event, 16)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case e := <-f.events:
+				out <- e
+			}
+		}
+	}()
+	return out
+}
+
+// copyUser simulates the user copying b.
+func (f *fakeClip) copyUser(k clip.Kind, b []byte) {
+	f.mu.Lock()
+	f.data[k] = b
+	f.mu.Unlock()
+	f.events <- clip.Event{Kind: k, Data: b}
+}
+
+func (f *fakeClip) emit(k clip.Kind, b []byte) { f.events <- clip.Event{Kind: k, Data: b} }
+
+// pair returns device 0 (fake clipboard) and device 1 (file clipboard), started.
+func pair(t *testing.T, echo time.Duration) (*world, *device, *device, *fakeClip) {
+	w := newWorld(t, 2)
+	fc := newFakeClip()
+	a, b := w.dev[0], w.dev[1]
+	a.cb = fc
+	w.startEcho(a, echo)
+	w.startEcho(b, echo)
+	return w, a, b, fc
+}
+
+func TestReCopyOfReceivedContentIsSent(t *testing.T) {
+	_, a, b, fc := pair(t, -1)
+	ctx := context.Background()
+	x, z := []byte("text X"), []byte("text Z")
+	_ = b.cb.Write(ctx, clip.KindText, x)
+	waitFor(t, "a applies X", 3*time.Second, func() bool { return bytes.Equal(readClip(a, clip.KindText), x) })
+	time.Sleep(400 * time.Millisecond)
+	fc.copyUser(clip.KindText, z)
+	waitFor(t, "b gets Z", 3*time.Second, func() bool { return bytes.Equal(readClip(b, clip.KindText), z) })
+	time.Sleep(700 * time.Millisecond) // beyond the duplicate window
+	fc.copyUser(clip.KindText, x)
+	waitFor(t, "b gets X again", 3*time.Second, func() bool { return bytes.Equal(readClip(b, clip.KindText), x) })
+	if a.d.Sent() != 2 {
+		t.Fatalf("a sent %d, want 2", a.d.Sent())
+	}
+}
+
+func TestOwnWriteNotEchoed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		k    clip.Kind
+		body []byte
+		rb   func(clip.Kind, []byte) []byte
+	}{
+		{"text", clip.KindText, []byte("hello echo"), nil},
+		{"png re-encoded", clip.KindPNG, pngBytes(300), func(_ clip.Kind, b []byte) []byte { return append(append([]byte(nil), b...), 0x01) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, a, b, fc := pair(t, 1500*time.Millisecond)
+			fc.readback = tc.rb
+			_ = b.cb.Write(context.Background(), tc.k, tc.body)
+			waitFor(t, "a applies", 3*time.Second, func() bool { return a.d.Applied() == 1 })
+			time.Sleep(900 * time.Millisecond)
+			if a.d.Sent() != 0 {
+				t.Fatalf("own write was re-sent (%d)", a.d.Sent())
+			}
+		})
+	}
+}
+
+func TestDifferentTextRightAfterRemoteApplyIsSent(t *testing.T) {
+	_, a, b, fc := pair(t, 1500*time.Millisecond)
+	ctx := context.Background()
+	z := []byte("my own copy")
+	_ = b.cb.Write(ctx, clip.KindText, []byte("remote X"))
+	waitFor(t, "a applies", 3*time.Second, func() bool { return a.d.Applied() == 1 })
+	fc.copyUser(clip.KindText, z)
+	waitFor(t, "b gets Z", 3*time.Second, func() bool { return bytes.Equal(readClip(b, clip.KindText), z) })
+}
+
+func TestFailedWriteLeavesNoMarker(t *testing.T) {
+	_, a, b, fc := pair(t, -1)
+	x := []byte("text X")
+	fc.mu.Lock()
+	fc.failNext = true
+	fc.mu.Unlock()
+	_ = b.cb.Write(context.Background(), clip.KindText, x)
+	waitFor(t, "write failure logged", 3*time.Second, func() bool { return strings.Contains(a.logs.String(), "cannot write clipboard") })
+	fc.copyUser(clip.KindText, x)
+	waitFor(t, "a sends X", 3*time.Second, func() bool { return a.d.Sent() == 1 })
+}
+
+func TestDuplicateEventSentOnce(t *testing.T) {
+	_, a, b, fc := pair(t, -1)
+	z := []byte("dup Z")
+	fc.copyUser(clip.KindText, z)
+	time.Sleep(110 * time.Millisecond) // past the debounce, inside the duplicate window
+	fc.emit(clip.KindText, z)
+	waitFor(t, "b gets Z", 3*time.Second, func() bool { return bytes.Equal(readClip(b, clip.KindText), z) })
+	time.Sleep(600 * time.Millisecond)
+	if a.d.Sent() != 1 {
+		t.Fatalf("a sent %d, want 1", a.d.Sent())
+	}
+}
+
+func TestRepeatedEchoOfOwnWriteNotSent(t *testing.T) {
+	_, a, b, fc := pair(t, -1)
+	x := []byte("echoed twice")
+	_ = b.cb.Write(context.Background(), clip.KindText, x)
+	waitFor(t, "a applies", 3*time.Second, func() bool { return a.d.Applied() == 1 })
+	for i := 0; i < 2; i++ {
+		time.Sleep(300 * time.Millisecond)
+		fc.emit(clip.KindText, x) // slow OS poll reports our own write again
+	}
+	time.Sleep(500 * time.Millisecond)
+	if a.d.Sent() != 0 {
+		t.Fatalf("repeated echo was sent back (%d)", a.d.Sent())
 	}
 }
